@@ -43,10 +43,12 @@ HTML_PAGE = """<!doctype html>
     .msg :first-child { margin-top: 0; }
     .msg :last-child { margin-bottom: 0; }
     .msg p { margin: 0 0 0.7em; }
-    .msg h1, .msg h2, .msg h3 { margin: 0.15em 0 0.45em; line-height: 1.2; }
+    .msg h1, .msg h2, .msg h3, .msg h4, .msg h5, .msg h6 { margin: 0.15em 0 0.45em; line-height: 1.2; }
     .msg h1 { font-size: 1.35em; }
     .msg h2 { font-size: 1.2em; }
     .msg h3 { font-size: 1.08em; }
+    .msg h4, .msg h5, .msg h6 { font-size: 1em; }
+    .msg hr { border: 0; border-top: 1px solid var(--line); margin: 0.35em 0 0.7em; }
     .msg ul, .msg ol { margin: 0 0 0.7em; padding-left: 1.4em; }
     .msg blockquote { margin: 0 0 0.7em; padding-left: 0.8em; border-left: 3px solid var(--line); opacity: .86; }
     .msg pre { overflow-x: auto; padding: 10px; border-radius: 6px; background: #0000001f; }
@@ -212,7 +214,14 @@ HTML_PAGE = """<!doctype html>
           flushTable();
         }
 
-        const heading = line.match(/^(#{1,3})\\s+(.+)$/);
+        if (/^\\s*([-*_])\\s*(\\1\\s*){2,}$/.test(line)) {
+          flushParagraph();
+          closeList();
+          html.push('<hr>');
+          continue;
+        }
+
+        const heading = line.match(/^(#{1,6})\\s+(.+)$/);
         if (heading) {
           flushParagraph();
           closeList();
@@ -295,7 +304,7 @@ HTML_PAGE = """<!doctype html>
 
     const translationInstructions = () => {
       if (!translationLanguage) return undefined;
-      return `Translate the assistant response into ${translationLanguage} in real time. Preserve Markdown formatting, code blocks, links, lists, and tables. Do not add commentary about the translation.`;
+      return `Translate all human-readable prose in the assistant response into ${translationLanguage} as it streams. Preserve Markdown syntax and structure exactly, including heading markers, thematic breaks, code blocks, inline code, links, lists, and tables. Translate heading text and table cell text, but do not translate code, URLs, or Markdown punctuation. Do not add commentary about the translation.`;
     };
 
     const renderSessions = () => {
