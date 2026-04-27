@@ -1,7 +1,8 @@
 import threading
 import time
 import os
-from typing import Any, Iterable
+from typing import Any, Dict, Iterable
+from urllib.parse import urljoin
 from flask import Flask, render_template_string, request, Response, jsonify
 import requests
 from werkzeug.serving import make_server
@@ -27,6 +28,9 @@ HTML_PAGE = """<!doctype html>
     #chat-list li:hover { background: #7f7f7f1a; }
     #chat-list li.active { border-left: 3px solid var(--accent); background: #7f7f7f2a; }
     form { display: flex; gap: 8px; padding: 12px; border-top: 1px solid var(--line); }
+    .toolbar { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-top: 1px solid var(--line); }
+    .toolbar label { font-size: 12px; font-weight: 700; opacity: .78; }
+    select { min-width: 220px; max-width: 100%; border-radius: 6px; border: 1px solid var(--line); padding: 7px 8px; font: inherit; background: Canvas; color: CanvasText; }
     textarea { flex: 1; border-radius: 6px; border: 1px solid var(--line); padding: 8px; font: inherit; }
     button { cursor: pointer; background: var(--accent); border: none; border-radius: 6px; padding: 8px 16px; color: white; font-weight: 600; }
     button:hover { background: var(--accent-dim); }
@@ -47,6 +51,12 @@ HTML_PAGE = """<!doctype html>
     </section>
     <section class="panel chat">
       <div id="messages"></div>
+      <div class="toolbar">
+        <label for="model-select">Model</label>
+        <select id="model-select" disabled>
+          <option value="">Loading models...</option>
+        </select>
+      </div>
       <form id="send-form">
         <textarea id="prompt" placeholder="Type a message" required></textarea>
         <input id="image-file" type="file" accept="image/*" />
@@ -58,7 +68,9 @@ HTML_PAGE = """<!doctype html>
   <script>
     let activeId = null;
     let sessions = JSON.parse(localStorage.getItem('endpoint_sessions') || '[]');
+    let selectedModel = localStorage.getItem('endpoint_selected_model') || '';
     const endpointUrl = "/v1/responses";
+    const modelsUrl = "/v1/models";
 
     const addMsgToUI = (role, content, isError = false) => {
       const el = document.createElement('div');
@@ -104,6 +116,39 @@ HTML_PAGE = """<!doctype html>
       localStorage.setItem('endpoint_sessions', JSON.stringify(sessions));
     };
 
+    const loadModels = async () => {
+      const select = document.getElementById('model-select');
+      try {
+        const r = await fetch(modelsUrl);
+        const data = await r.json();
+        if (!r.ok) throw new Error(data.error || 'Failed to load models');
+
+        const models = Array.isArray(data.data) ? data.data : [];
+        select.innerHTML = '';
+        if (models.length === 0) {
+          select.appendChild(new Option('No models available', ''));
+          return;
+        }
+
+        models
+          .map(model => typeof model === 'string' ? model : model.id)
+          .filter(Boolean)
+          .sort((a, b) => a.localeCompare(b))
+          .forEach(id => select.appendChild(new Option(id, id)));
+
+        if (!selectedModel || !models.some(model => (typeof model === 'string' ? model : model.id) === selectedModel)) {
+          selectedModel = select.options[0].value;
+          localStorage.setItem('endpoint_selected_model', selectedModel);
+        }
+        select.value = selectedModel;
+        select.disabled = false;
+      } catch (err) {
+        select.innerHTML = '';
+        select.appendChild(new Option('Failed to load models', ''));
+        addMsgToUI('system', 'Error loading models: ' + err.message, true);
+      }
+    };
+
     const readFileAsDataUrl = (file) => new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => resolve(reader.result);
@@ -142,6 +187,10 @@ HTML_PAGE = """<!doctype html>
         alert("Please select or create a session first.");
         return;
       }
+      if (!selectedModel) {
+        alert("Please select a model first.");
+        return;
+      }
 
       const promptEl = document.getElementById('prompt');
       const imageInput = document.getElementById('image-file');
@@ -177,10 +226,10 @@ HTML_PAGE = """<!doctype html>
         ];
         const r = await fetch(endpointUrl, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer """ + os.getenv('NANOBOT_API_KEY', '') + """' },
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             input: inputPayload,
-            model: "example-model",
+            model: selectedModel,
             user: "web-test-user",
             previous_response_id: prevId,
             stream: true
@@ -248,6 +297,13 @@ HTML_PAGE = """<!doctype html>
       }
     };
 
+    document.getElementById('model-select').onchange = (e) => {
+      selectedModel = e.target.value;
+      localStorage.setItem('endpoint_selected_model', selectedModel);
+    };
+
+    loadModels();
+
     if (sessions.length > 0) {
       selectSession(sessions[0].id);
     } else {
@@ -265,6 +321,28 @@ class TestEndpointStreamingWebChat:
         self._setup_routes()
         self.config = {}
 
+    def _config_value(self, name: str, default: Any = None) -> Any:
+        if isinstance(self.config, dict):
+            return self.config.get(name, default)
+        return getattr(self.config, name, default)
+
+    def _endpoint_url(self, path: str) -> str:
+        path_name = path.strip("/").split("/")[-1]
+        configured = self._config_value(f"{path_name}_url")
+        if configured:
+            return configured
+
+        responses_url = self._config_value("endpoint_url", "http://localhost:8080/v1/responses")
+        if responses_url.endswith("/v1/responses"):
+            return responses_url[:-len("/v1/responses")] + path
+        return urljoin(responses_url.rstrip("/") + "/", path.lstrip("/"))
+
+    def _auth_headers(self) -> Dict[str, str]:
+        return {
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer ' + os.getenv('NANOBOT_API_KEY', '')
+        }
+
     def _setup_routes(self) -> None:
         """Define routes for the test interface."""
 
@@ -275,15 +353,15 @@ class TestEndpointStreamingWebChat:
         @self.app.route('/v1/responses', methods=['POST'])
         def proxy_stream():
             """Proxy the streaming request to the actual EndpointChannel."""
-            endpoint_url = getattr(self.config, "endpoint_url", "http://localhost:8080/v1/responses")
+            endpoint_url = self._endpoint_url("/v1/responses")
             payload = dict(request.json or {})
             payload["stream"] = True
             try:
                 upstream = requests.post(
                     endpoint_url,
-                    headers={ 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + os.getenv('NANOBOT_API_KEY', '') },
+                    headers=self._auth_headers(),
                     json=payload,
-                    timeout=getattr(self.config, "request_timeout", 65.0),
+                    timeout=self._config_value("request_timeout", 65.0),
                     stream=True
                 )
 
@@ -300,6 +378,22 @@ class TestEndpointStreamingWebChat:
                 return Response(generate(), status=upstream.status_code, mimetype="text/event-stream", headers=headers)
             except Exception as e:
                 logger.error(f"Responses streaming proxy error: {e}")
+                return jsonify({"error": str(e)}), 500
+
+        @self.app.route('/v1/models', methods=['GET'])
+        def proxy_models():
+            """Proxy model listing to the configured endpoint."""
+            models_url = self._endpoint_url("/v1/models")
+            try:
+                upstream = requests.get(
+                    models_url,
+                    headers=self._auth_headers(),
+                    timeout=self._config_value("request_timeout", 65.0)
+                )
+                content_type = upstream.headers.get("Content-Type", "application/json")
+                return Response(upstream.content, status=upstream.status_code, content_type=content_type)
+            except Exception as e:
+                logger.error(f"Models proxy error: {e}")
                 return jsonify({"error": str(e)}), 500
 
     def start(self):
