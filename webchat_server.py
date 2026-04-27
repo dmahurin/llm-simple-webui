@@ -119,6 +119,7 @@ HTML_PAGE = """<!doctype html>
         return token;
       });
       text = text
+        .replace(/&lt;br\\s*\\/?&gt;/gi, '<br>')
         .replace(/\\[([^\\]]+)\\]\\((https?:\\/\\/[^\\s)]+)\\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
         .replace(/\\*\\*([^*]+)\\*\\*/g, '<strong>$1</strong>')
         .replace(/__([^_]+)__/g, '<strong>$1</strong>')
@@ -304,7 +305,7 @@ HTML_PAGE = """<!doctype html>
 
     const translationInstructions = () => {
       if (!translationLanguage) return undefined;
-      return `Translate all human-readable prose in the assistant response into ${translationLanguage} as it streams. Preserve Markdown syntax and structure exactly, including heading markers, thematic breaks, code blocks, inline code, links, lists, and tables. Translate heading text and table cell text, but do not translate code, URLs, or Markdown punctuation. Do not add commentary about the translation.`;
+      return `Translate all human-readable prose in the assistant response into ${translationLanguage} as it streams. Preserve Markdown syntax and structure exactly, including heading markers, thematic breaks, code blocks, inline code, links, lists, tables, and literal <br> line break tags. Translate heading text and table cell text, but do not translate code, URLs, <br> tags, or Markdown punctuation. Do not add commentary about the translation.`;
     };
 
     const renderSessions = () => {
