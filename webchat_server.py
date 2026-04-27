@@ -28,7 +28,7 @@ HTML_PAGE = """<!doctype html>
     #chat-list li:hover { background: #7f7f7f1a; }
     #chat-list li.active { border-left: 3px solid var(--accent); background: #7f7f7f2a; }
     form { display: flex; gap: 8px; padding: 12px; border-top: 1px solid var(--line); }
-    .toolbar { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-top: 1px solid var(--line); }
+    .toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 12px; border-top: 1px solid var(--line); }
     .toolbar label { font-size: 12px; font-weight: 700; opacity: .78; }
     select { min-width: 220px; max-width: 100%; border-radius: 6px; border: 1px solid var(--line); padding: 7px 8px; font: inherit; background: Canvas; color: CanvasText; }
     textarea { flex: 1; border-radius: 6px; border: 1px solid var(--line); padding: 8px; font: inherit; }
@@ -40,6 +40,22 @@ HTML_PAGE = """<!doctype html>
     .assistant { align-self: flex-start; background: #7f7f7f1f; border-bottom-left-radius: 4px; }
     .system { align-self: center; font-size: 12px; opacity: 0.7; font-style: italic; border: none; background: none; }
     .error { color: #f87171; border-color: #f87171; }
+    .msg :first-child { margin-top: 0; }
+    .msg :last-child { margin-bottom: 0; }
+    .msg p { margin: 0 0 0.7em; }
+    .msg h1, .msg h2, .msg h3 { margin: 0.15em 0 0.45em; line-height: 1.2; }
+    .msg h1 { font-size: 1.35em; }
+    .msg h2 { font-size: 1.2em; }
+    .msg h3 { font-size: 1.08em; }
+    .msg ul, .msg ol { margin: 0 0 0.7em; padding-left: 1.4em; }
+    .msg blockquote { margin: 0 0 0.7em; padding-left: 0.8em; border-left: 3px solid var(--line); opacity: .86; }
+    .msg pre { overflow-x: auto; padding: 10px; border-radius: 6px; background: #0000001f; }
+    .msg code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .92em; background: #00000018; border-radius: 4px; padding: 0.1em 0.28em; }
+    .msg pre code { background: none; padding: 0; }
+    .msg a { color: var(--accent); }
+    .msg table { border-collapse: collapse; margin: 0 0 0.7em; width: 100%; }
+    .msg th, .msg td { border: 1px solid var(--line); padding: 6px 8px; text-align: left; }
+    .msg th { background: #00000014; }
   </style>
 </head>
 <body>
@@ -56,6 +72,19 @@ HTML_PAGE = """<!doctype html>
         <select id="model-select" disabled>
           <option value="">Loading models...</option>
         </select>
+        <label for="translate-select">Translate</label>
+        <select id="translate-select">
+          <option value="">Off</option>
+          <option value="English">English</option>
+          <option value="Spanish">Spanish</option>
+          <option value="French">French</option>
+          <option value="German">German</option>
+          <option value="Italian">Italian</option>
+          <option value="Portuguese">Portuguese</option>
+          <option value="Japanese">Japanese</option>
+          <option value="Korean">Korean</option>
+          <option value="Chinese">Chinese</option>
+        </select>
       </div>
       <form id="send-form">
         <textarea id="prompt" placeholder="Type a message" required></textarea>
@@ -69,15 +98,176 @@ HTML_PAGE = """<!doctype html>
     let activeId = null;
     let sessions = JSON.parse(localStorage.getItem('endpoint_sessions') || '[]');
     let selectedModel = localStorage.getItem('endpoint_selected_model') || '';
+    let translationLanguage = localStorage.getItem('endpoint_translation_language') || '';
     const endpointUrl = "/v1/responses";
     const modelsUrl = "/v1/models";
+
+    const escapeHtml = (value) => value
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+
+    const renderInlineMarkdown = (value) => {
+      const codeParts = [];
+      let text = escapeHtml(value).replace(/`([^`]+)`/g, (_, code) => {
+        const token = `@@CODE${codeParts.length}@@`;
+        codeParts.push(`<code>${code}</code>`);
+        return token;
+      });
+      text = text
+        .replace(/\\[([^\\]]+)\\]\\((https?:\\/\\/[^\\s)]+)\\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
+        .replace(/\\*\\*([^*]+)\\*\\*/g, '<strong>$1</strong>')
+        .replace(/__([^_]+)__/g, '<strong>$1</strong>')
+        .replace(/\\*([^*]+)\\*/g, '<em>$1</em>')
+        .replace(/_([^_]+)_/g, '<em>$1</em>');
+      codeParts.forEach((html, index) => {
+        text = text.replace(`@@CODE${index}@@`, html);
+      });
+      return text;
+    };
+
+    const renderMarkdown = (content) => {
+      const lines = content.replace(/\\r\\n/g, '\\n').split('\\n');
+      const html = [];
+      let paragraph = [];
+      let listType = null;
+      let inCode = false;
+      let codeLines = [];
+      let tableRows = [];
+
+      const flushParagraph = () => {
+        if (paragraph.length) {
+          html.push(`<p>${renderInlineMarkdown(paragraph.join(' '))}</p>`);
+          paragraph = [];
+        }
+      };
+      const closeList = () => {
+        if (listType) {
+          html.push(`</${listType}>`);
+          listType = null;
+        }
+      };
+      const splitTableRow = (line) => line
+        .trim()
+        .replace(/^\\|/, '')
+        .replace(/\\|$/, '')
+        .split('|')
+        .map(cell => cell.trim());
+      const isTableDivider = (line) => /^\\s*\\|?\\s*:?-{3,}:?\\s*(\\|\\s*:?-{3,}:?\\s*)+\\|?\\s*$/.test(line);
+      const flushTable = () => {
+        if (!tableRows.length) return;
+        const [header, divider, ...body] = tableRows;
+        if (!divider || !isTableDivider(divider)) {
+          paragraph.push(...tableRows);
+          tableRows = [];
+          return;
+        }
+        const headerCells = splitTableRow(header)
+          .map(cell => `<th>${renderInlineMarkdown(cell)}</th>`)
+          .join('');
+        const bodyRows = body.map(row => {
+          const cells = splitTableRow(row)
+            .map(cell => `<td>${renderInlineMarkdown(cell)}</td>`)
+            .join('');
+          return `<tr>${cells}</tr>`;
+        }).join('');
+        html.push(`<table><thead><tr>${headerCells}</tr></thead><tbody>${bodyRows}</tbody></table>`);
+        tableRows = [];
+      };
+
+      for (const line of lines) {
+        if (line.startsWith('```')) {
+          if (inCode) {
+            html.push(`<pre><code>${escapeHtml(codeLines.join('\\n'))}</code></pre>`);
+            codeLines = [];
+            inCode = false;
+          } else {
+            flushParagraph();
+            closeList();
+            flushTable();
+            inCode = true;
+          }
+          continue;
+        }
+        if (inCode) {
+          codeLines.push(line);
+          continue;
+        }
+
+        if (!line.trim()) {
+          flushParagraph();
+          closeList();
+          flushTable();
+          continue;
+        }
+
+        if (line.includes('|')) {
+          flushParagraph();
+          closeList();
+          tableRows.push(line);
+          continue;
+        } else {
+          flushTable();
+        }
+
+        const heading = line.match(/^(#{1,3})\\s+(.+)$/);
+        if (heading) {
+          flushParagraph();
+          closeList();
+          const level = heading[1].length;
+          html.push(`<h${level}>${renderInlineMarkdown(heading[2])}</h${level}>`);
+          continue;
+        }
+
+        const quote = line.match(/^>\\s?(.+)$/);
+        if (quote) {
+          flushParagraph();
+          closeList();
+          html.push(`<blockquote>${renderInlineMarkdown(quote[1])}</blockquote>`);
+          continue;
+        }
+
+        const ordered = line.match(/^\\s*\\d+\\.\\s+(.+)$/);
+        const unordered = line.match(/^\\s*[-*+]\\s+(.+)$/);
+        if (ordered || unordered) {
+          flushParagraph();
+          const nextType = ordered ? 'ol' : 'ul';
+          if (listType !== nextType) {
+            closeList();
+            listType = nextType;
+            html.push(`<${listType}>`);
+          }
+          html.push(`<li>${renderInlineMarkdown((ordered || unordered)[1])}</li>`);
+          continue;
+        }
+
+        closeList();
+        paragraph.push(line.trim());
+      }
+
+      if (inCode) html.push(`<pre><code>${escapeHtml(codeLines.join('\\n'))}</code></pre>`);
+      flushTable();
+      flushParagraph();
+      closeList();
+      return html.join('');
+    };
+
+    const setMsgContent = (el, content) => {
+      if (el.classList.contains('system') || el.classList.contains('error')) {
+        el.textContent = content;
+      } else {
+        el.innerHTML = renderMarkdown(content);
+      }
+      document.getElementById('messages').scrollTop = document.getElementById('messages').scrollHeight;
+    };
 
     const addMsgToUI = (role, content, isError = false) => {
       const el = document.createElement('div');
       el.className = `msg ${role} ${isError ? 'error' : ''}`;
-      el.textContent = content;
       document.getElementById('messages').appendChild(el);
-      document.getElementById('messages').scrollTop = document.getElementById('messages').scrollHeight;
+      setMsgContent(el, content);
       return el;
     };
 
@@ -101,6 +291,11 @@ HTML_PAGE = """<!doctype html>
       } else {
         history.forEach(m => addMsgToUI(m.role, m.content));
       }
+    };
+
+    const translationInstructions = () => {
+      if (!translationLanguage) return undefined;
+      return `Translate the assistant response into ${translationLanguage} in real time. Preserve Markdown formatting, code blocks, links, lists, and tables. Do not add commentary about the translation.`;
     };
 
     const renderSessions = () => {
@@ -229,6 +424,7 @@ HTML_PAGE = """<!doctype html>
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             input: inputPayload,
+            instructions: translationInstructions(),
             model: selectedModel,
             user: "web-test-user",
             previous_response_id: prevId,
@@ -263,7 +459,7 @@ HTML_PAGE = """<!doctype html>
 
               if (event === 'response.output_text.delta' && payload && payload.delta) {
                 streamText += payload.delta;
-                streamEl.textContent = streamText;
+                setMsgContent(streamEl, streamText);
               } else if (event === 'response.completed' && payload) {
                 finalResponseId = payload.id || finalResponseId;
                 if (payload.output && Array.isArray(payload.output)) {
@@ -273,7 +469,7 @@ HTML_PAGE = """<!doctype html>
                     if (textPart) streamText = textPart.text;
                   }
                 }
-                streamEl.textContent = streamText;
+                setMsgContent(streamEl, streamText);
               } else if (event === 'response.error') {
                 throw new Error((payload && payload.error) || 'Server error');
               }
@@ -300,6 +496,13 @@ HTML_PAGE = """<!doctype html>
     document.getElementById('model-select').onchange = (e) => {
       selectedModel = e.target.value;
       localStorage.setItem('endpoint_selected_model', selectedModel);
+    };
+
+    const translateSelect = document.getElementById('translate-select');
+    translateSelect.value = translationLanguage;
+    translateSelect.onchange = (e) => {
+      translationLanguage = e.target.value;
+      localStorage.setItem('endpoint_translation_language', translationLanguage);
     };
 
     loadModels();
