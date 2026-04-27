@@ -28,6 +28,8 @@ HTML_PAGE = """<!doctype html>
     #chat-list li:hover { background: #7f7f7f1a; }
     #chat-list li.active { border-left: 3px solid var(--accent); background: #7f7f7f2a; }
     form { display: flex; gap: 8px; padding: 12px; border-top: 1px solid var(--line); }
+    .chat-actions { display: flex; gap: 8px; padding: 10px 12px; border-top: 1px solid var(--line); }
+    .chat-actions button { flex: 1; padding: 7px 10px; }
     .toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 12px; border-top: 1px solid var(--line); }
     .toolbar label { font-size: 12px; font-weight: 700; opacity: .78; }
     select { min-width: 220px; max-width: 100%; border-radius: 6px; border: 1px solid var(--line); padding: 7px 8px; font: inherit; background: Canvas; color: CanvasText; }
@@ -65,6 +67,11 @@ HTML_PAGE = """<!doctype html>
     <section class="panel chats">
       <h2>Chats</h2>
       <ul id="chat-list"></ul>
+      <div class="chat-actions">
+        <button type="button" id="export-chats-btn">Export</button>
+        <button type="button" id="import-chats-btn">Import</button>
+        <input id="import-chats-file" type="file" accept="application/json,.json" hidden />
+      </div>
       <form id="new-chat-form"><input id="chat-title" placeholder="Session Name" required style="flex:1; padding:8px; border-radius:6px; border:1px solid var(--line);" /><button type="submit">New</button></form>
     </section>
     <section class="panel chat">
@@ -289,6 +296,124 @@ HTML_PAGE = """<!doctype html>
       return JSON.parse(localStorage.getItem(`history_${id}`) || '[]');
     };
 
+    const normalizeMessageContent = (content) => {
+      if (typeof content === 'string') return content;
+      if (!Array.isArray(content)) return String(content ?? '');
+      return content.map(part => {
+        if (typeof part === 'string') return part;
+        if (!part || typeof part !== 'object') return '';
+        if (typeof part.text === 'string') return part.text;
+        if (part.type === 'input_text' && typeof part.text === 'string') return part.text;
+        if (part.type === 'output_text' && typeof part.text === 'string') return part.text;
+        if (part.type === 'image_url') return '[image]';
+        return '';
+      }).filter(Boolean).join('\\n');
+    };
+
+    const toOpenAiMessage = (message) => ({
+      role: message.role,
+      content: normalizeMessageContent(message.content)
+    });
+
+    const fromOpenAiMessage = (message) => {
+      const role = ['system', 'user', 'assistant'].includes(message.role) ? message.role : 'user';
+      return {
+        role,
+        content: normalizeMessageContent(message.content)
+      };
+    };
+
+    const currentExportPayload = () => ({
+      object: 'chat.history',
+      exported_at: new Date().toISOString(),
+      data: sessions.map(session => ({
+        title: session.title,
+        messages: getHistory(session.id)
+          .filter(message => ['system', 'user', 'assistant'].includes(message.role))
+          .map(toOpenAiMessage)
+      }))
+    });
+
+    const downloadJson = (filename, data) => {
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    };
+
+    const sessionTitleFromMessages = (messages, fallback) => {
+      const firstUser = messages.find(message => message.role === 'user' && message.content);
+      if (!firstUser) return fallback;
+      return firstUser.content.replace(/\\s+/g, ' ').slice(0, 48) || fallback;
+    };
+
+    const importedSessionsFromJson = (data) => {
+      if (Array.isArray(data)) {
+        if (data.every(item => item && typeof item === 'object' && 'role' in item)) {
+          const messages = data.map(fromOpenAiMessage).filter(message => message.content);
+          return [{ title: sessionTitleFromMessages(messages, 'Imported chat'), messages }];
+        }
+        return data.flatMap((item, index) => importedSessionsFromJson({
+          title: item && item.title ? item.title : `Imported chat ${index + 1}`,
+          messages: item && (item.messages || item.history)
+        }));
+      }
+
+      if (!data || typeof data !== 'object') {
+        throw new Error('JSON must be an object or array');
+      }
+
+      if (Array.isArray(data.data)) {
+        return data.data.flatMap((item, index) => importedSessionsFromJson({
+          title: item && item.title ? item.title : `Imported chat ${index + 1}`,
+          messages: item && (item.messages || item.history)
+        }));
+      }
+
+      if (Array.isArray(data.messages) || Array.isArray(data.history)) {
+        const rawMessages = data.messages || data.history;
+        const messages = rawMessages.map(fromOpenAiMessage).filter(message => message.content);
+        if (messages.length === 0) return [];
+        return [{
+          title: data.title || sessionTitleFromMessages(messages, 'Imported chat'),
+          messages
+        }];
+      }
+
+      if (data.choices && Array.isArray(data.choices)) {
+        const messages = data.choices
+          .map(choice => choice && choice.message)
+          .filter(Boolean)
+          .map(fromOpenAiMessage)
+          .filter(message => message.content);
+        return messages.length ? [{ title: data.title || 'Imported chat', messages }] : [];
+      }
+
+      throw new Error('No OpenAI-style messages found');
+    };
+
+    const importChatHistory = (data) => {
+      const imported = importedSessionsFromJson(data);
+      if (imported.length === 0) {
+        throw new Error('No messages found');
+      }
+
+      const created = imported.map((item, index) => {
+        const id = `sess_${Date.now().toString(16)}_${index}`;
+        const title = item.title || `Imported chat ${index + 1}`;
+        saveHistory(id, item.messages);
+        return { id, title };
+      });
+      sessions = [...created, ...sessions];
+      selectSession(created[0].id);
+      return created.length;
+    };
+
     const selectSession = (id) => {
       activeId = id;
       renderSessions();
@@ -384,6 +509,27 @@ HTML_PAGE = """<!doctype html>
       sessions.unshift({ id, title });
       document.getElementById('chat-title').value = '';
       selectSession(id);
+    };
+
+    document.getElementById('export-chats-btn').onclick = () => {
+      downloadJson(`chat-history-${new Date().toISOString().slice(0, 10)}.json`, currentExportPayload());
+    };
+
+    document.getElementById('import-chats-btn').onclick = () => {
+      document.getElementById('import-chats-file').click();
+    };
+
+    document.getElementById('import-chats-file').onchange = async (e) => {
+      const file = e.target.files && e.target.files[0] ? e.target.files[0] : null;
+      e.target.value = '';
+      if (!file) return;
+      try {
+        const data = JSON.parse(await file.text());
+        const count = importChatHistory(data);
+        addMsgToUI('system', `Imported ${count} chat${count === 1 ? '' : 's'}.`);
+      } catch (err) {
+        addMsgToUI('system', 'Import error: ' + err.message, true);
+      }
     };
 
     document.getElementById('send-form').onsubmit = async (e) => {
