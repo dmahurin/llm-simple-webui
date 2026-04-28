@@ -323,6 +323,26 @@ HTML_PAGE = """<!doctype html>
       };
     };
 
+    const historyMessageToInputItem = (message) => {
+      const role = ['system', 'user', 'assistant'].includes(message.role) ? message.role : 'user';
+      const text = normalizeMessageContent(message.content).trim();
+      if (!text) return null;
+      return {
+        type: "message",
+        role,
+        content: [{
+          type: role === "assistant" ? "output_text" : "input_text",
+          text
+        }]
+      };
+    };
+
+    const newUserInputItem = (contentParts) => ({
+      type: "message",
+      role: "user",
+      content: contentParts
+    });
+
     const currentExportPayload = () => ({
       object: 'chat.history',
       exported_at: new Date().toISOString(),
@@ -556,8 +576,6 @@ HTML_PAGE = """<!doctype html>
       sendBtn.disabled = true;
 
       const history = getHistory(activeId);
-      const lastAssistantMsg = [...history].reverse().find(m => m.role === 'assistant' && m.id);
-      const prevId = lastAssistantMsg ? lastAssistantMsg.id : undefined;
 
       const userLabel = imageFile ? (content ? content + " [image]" : "[image]") : content;
       addMsgToUI('user', userLabel);
@@ -572,8 +590,13 @@ HTML_PAGE = """<!doctype html>
         const contentParts = [];
         if (content) contentParts.push({ type: "input_text", text: content });
         if (imageDataUrl) contentParts.push({ type: "image_url", image_url: { url: imageDataUrl } });
+        const priorInput = history
+          .slice(0, -1)
+          .map(historyMessageToInputItem)
+          .filter(Boolean);
         const inputPayload = [
-          { type: "message", role: "user", content: contentParts }
+          ...priorInput,
+          newUserInputItem(contentParts)
         ];
         const r = await fetch(endpointUrl, {
           method: 'POST',
@@ -583,7 +606,6 @@ HTML_PAGE = """<!doctype html>
             instructions: translationInstructions(),
             model: selectedModel,
             user: "web-test-user",
-            previous_response_id: prevId,
             stream: true
           })
         });
